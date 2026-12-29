@@ -9,10 +9,11 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.unit.dp
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
 import com.venomous.core.ApkInstrumenter
 import com.venomous.core.ApkRebuilder
+import com.venomous.core.ApkVerification
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -28,6 +29,10 @@ fun LabScreen() {
     var running by remember { mutableStateOf(false) }
     var status by remember { mutableStateOf("READY") }
     var report by remember { mutableStateOf<List<String>>(emptyList()) }
+
+    val auditFile = remember {
+        File(context.filesDir, "venomous_audit.log")
+    }
 
     val picker = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument()
@@ -55,11 +60,11 @@ fun LabScreen() {
                             file.inputStream().use { input ->
                                 input.copyTo(output)
                             }
-                        } ?: error("Cannot write selected destination")
+                        } ?: error("Cannot save APK")
                     }
 
-                    status = "SIGNED APK SAVED"
-                    report = report + "Saved APK to selected location"
+                    status = "APK SAVED"
+                    report = report + "Saved APK successfully"
                 } catch (e: Exception) {
                     status = "SAVE FAILED"
                     report = report + (e.message ?: "Save error")
@@ -85,18 +90,48 @@ fun LabScreen() {
         return temp
     }
 
+    fun addAudit(message: String) {
+        auditFile.appendText(
+            "${System.currentTimeMillis()} | $message\n"
+        )
+    }
+
+    fun execute(title: String, action: suspend () -> List<String>) {
+        scope.launch {
+            running = true
+            status = title
+            report = listOf("$title...")
+
+            try {
+                val result = withContext(Dispatchers.IO) {
+                    action()
+                }
+                report = result
+                status = "$title COMPLETE"
+            } catch (e: Exception) {
+                report = listOf(
+                    "$title FAILED",
+                    e.message ?: "Unknown error"
+                )
+                status = "ERROR"
+            } finally {
+                running = false
+            }
+        }
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
             .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
+        verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         Text(
             "VENOMOUS LAB",
             style = MaterialTheme.typography.headlineMedium
         )
 
-        Text("APK Inspection • Rebuilding • Signing")
+        Text("APK Inspection • Verification • Signing • Audit")
 
         OutlinedButton(
             onClick = {
@@ -114,49 +149,23 @@ fun LabScreen() {
 
         Button(
             onClick = {
-                val selected = apkUri ?: return@Button
+                val uri = apkUri ?: return@Button
 
-                scope.launch {
-                    running = true
-                    status = "INSPECTING"
-                    report = listOf("Starting APK inspection...")
+                execute("APK INSPECTION") {
+                    val work = File(context.cacheDir, "venomous")
+                    work.mkdirs()
+                    val temp = copySelected(uri)
 
                     try {
-                        val result = withContext(Dispatchers.IO) {
-                            val work = File(context.cacheDir, "venomous")
-                            work.mkdirs()
-                            val temp = copySelected(selected)
-
-                            try {
-                                val inspection =
-                                    ApkInstrumenter().inspect(temp, work)
-
-                                File(
-                                    context.filesDir,
-                                    "venomous_audit.log"
-                                ).appendText(
-                                    "\n${System.currentTimeMillis()} " +
-                                    "Inspection ${inspection.sha256}; " +
-                                    "warnings=${inspection.suspicious}\n"
-                                )
-
-                                inspection.findings +
-                                    listOf("SHA-256: ${inspection.sha256}")
-                            } finally {
-                                temp.delete()
-                            }
-                        }
-
-                        report = result
-                        status = "INSPECTION COMPLETE"
-                    } catch (e: Exception) {
-                        report = listOf(
-                            "INSPECTION FAILED",
-                            e.message ?: "Unknown error"
+                        val result = ApkInstrumenter().inspect(temp, work)
+                        addAudit(
+                            "INSPECTION | SHA256=${result.sha256} | " +
+                            "warnings=${result.suspicious}"
                         )
-                        status = "ERROR"
+                        result.findings +
+                            "SHA-256: ${result.sha256}"
                     } finally {
-                        running = false
+                        temp.delete()
                     }
                 }
             },
@@ -168,57 +177,55 @@ fun LabScreen() {
 
         Button(
             onClick = {
-                val selected = apkUri ?: return@Button
+                val uri = apkUri ?: return@Button
 
-                scope.launch {
-                    running = true
-                    signedFile = null
-                    status = "REBUILDING AND SIGNING"
-                    report = listOf(
-                        "Creating a separate APK copy...",
-                        "Checking ZIP paths and duplicate entries...",
-                        "Removing obsolete APK signature metadata...",
-                        "Aligning and signing..."
-                    )
+                execute("SIGNATURE VERIFICATION") {
+                    val temp = copySelected(uri)
+                    try {
+                        val result = ApkVerification(context).verify(temp)
+                        addAudit("SIGNATURE VERIFICATION | ${temp.name}")
+                        result
+                    } finally {
+                        temp.delete()
+                    }
+                }
+            },
+            enabled = apkUri != null && !running,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Text("VERIFY SIGNATURE + MANIFEST")
+        }
+
+        Button(
+            onClick = {
+                val uri = apkUri ?: return@Button
+                signedFile = null
+
+                execute("REBUILD AND SIGN") {
+                    val temp = copySelected(uri)
 
                     try {
-                        val result = withContext(Dispatchers.IO) {
-                            val work = File(context.cacheDir, "venomous")
-                            work.mkdirs()
-                            val temp = copySelected(selected)
+                        val output = File(
+                            context.filesDir,
+                            "venomous_exports"
+                        )
+                        output.mkdirs()
 
-                            try {
-                                val output = File(
-                                    context.filesDir,
-                                    "venomous_exports"
-                                )
-                                output.mkdirs()
-
-                                ApkRebuilder().rebuildAndSign(temp, output)
-                            } finally {
-                                temp.delete()
-                            }
-                        }
+                        val result = ApkRebuilder()
+                            .rebuildAndSign(temp, output)
 
                         signedFile = result
-                        report = listOf(
+                        addAudit("REBUILD + SIGN | ${result.name}")
+
+                        listOf(
                             "Rebuild completed",
-                            "APK signed with local Android Keystore key",
                             "Signature verification passed",
-                            "Native library alignment requested: 4096 bytes",
-                            "Original APK was not modified",
+                            "Original APK preserved",
                             "Output: ${result.name}",
-                            "Press SAVE SIGNED APK to export it"
+                            "Use SAVE SIGNED APK to export"
                         )
-                        status = "REBUILD AND SIGN COMPLETE"
-                    } catch (e: Exception) {
-                        report = listOf(
-                            "REBUILD FAILED",
-                            e.message ?: "Unknown error"
-                        )
-                        status = "ERROR"
                     } finally {
-                        running = false
+                        temp.delete()
                     }
                 }
             },
@@ -241,11 +248,50 @@ fun LabScreen() {
         HorizontalDivider()
 
         Text(
-            "SECURITY REPORT",
+            "AUDIT LOG",
             style = MaterialTheme.typography.titleMedium
         )
 
-        LazyColumn(modifier = Modifier.weight(1f)) {
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(
+                enabled = !running,
+                onClick = {
+                    execute("LOAD AUDIT LOG") {
+                        if (!auditFile.exists()) {
+                            listOf("No audit records yet")
+                        } else {
+                            auditFile.readLines()
+                                .takeLast(300)
+                                .reversed()
+                        }
+                    }
+                }
+            ) {
+                Text("VIEW LOG")
+            }
+
+            OutlinedButton(
+                enabled = !running,
+                onClick = {
+                    auditFile.writeText("")
+                    report = listOf("Audit log cleared")
+                    status = "LOG CLEARED"
+                }
+            ) {
+                Text("CLEAR LOG")
+            }
+        }
+
+        HorizontalDivider()
+
+        Text(
+            "RESULTS",
+            style = MaterialTheme.typography.titleMedium
+        )
+
+        LazyColumn(
+            modifier = Modifier.weight(1f)
+        ) {
             items(report) { line ->
                 Text(
                     line,
