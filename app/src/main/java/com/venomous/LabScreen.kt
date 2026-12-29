@@ -1,4 +1,3 @@
-
 package com.venomous
 
 import android.net.Uri
@@ -10,149 +9,148 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
-import java.net.Inet4Address
-import java.net.InetAddress
-
-private fun isPrivateIPv4(host: String): Boolean {
-    val address = try {
-        InetAddress.getByName(host)
-    } catch (_: Exception) {
-        return false
-    }
-
-    if (address !is Inet4Address) return false
-
-    val b = address.address.map { it.toInt() and 255 }
-
-    return b[0] == 10 ||
-        (b[0] == 172 && b[1] in 16..31) ||
-        (b[0] == 192 && b[1] == 168)
-}
+import kotlinx.coroutines.withContext
+import java.io.File
 
 @Composable
 fun LabScreen() {
-    var apkUri by remember { mutableStateOf<Uri?>(null) }
-    var host by remember { mutableStateOf("127.0.0.1") }
-    var port by remember { mutableStateOf("4444") }
-    var payload by remember { mutableStateOf("Reverse TCP") }
-    var running by remember { mutableStateOf(false) }
+    val context = androidx.compose.ui.platform.LocalContext.current
 
-    val logs = remember { mutableStateListOf<String>() }
+    var apkUri by remember { mutableStateOf<Uri?>(null) }
+    var running by remember { mutableStateOf(false) }
+    var report by remember { mutableStateOf<List<String>>(emptyList()) }
+    var status by remember { mutableStateOf("READY") }
+
     val scope = rememberCoroutineScope()
 
     val launcher = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument()
     ) { uri ->
         apkUri = uri
-        uri?.let { logs.add("APK selected: $it") }
+        report = emptyList()
+        status = if (uri != null) "APK SELECTED" else "READY"
     }
 
-    val privateAddress = isPrivateIPv4(host)
-
     Column(
-        Modifier
+        modifier = Modifier
             .fillMaxSize()
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        Text("VENOMOUS LAB", style = MaterialTheme.typography.headlineMedium)
+        Text(
+            "VENOMOUS LAB",
+            style = MaterialTheme.typography.headlineMedium
+        )
+
+        Text("APK Security Inspection")
 
         OutlinedButton(
-            onClick = { launcher.launch(arrayOf("application/vnd.android.package-archive")) },
+            onClick = {
+                launcher.launch(
+                    arrayOf("application/vnd.android.package-archive")
+                )
+            },
             modifier = Modifier.fillMaxWidth()
         ) {
-            Text(apkUri?.lastPathSegment ?: "SELECT APK")
+            Text(
+                if (apkUri == null) "SELECT APK"
+                else "CHANGE SELECTED APK"
+            )
         }
 
-        Text("Payload Configuration")
-
-        var expanded by remember { mutableStateOf(false) }
-
-        Box {
-            OutlinedButton(onClick = { expanded = true }) {
-                Text(payload)
-            }
-
-            DropdownMenu(
-                expanded = expanded,
-                onDismissRequest = { expanded = false }
-            ) {
-                listOf("Reverse TCP", "Reverse UDP").forEach {
-                    DropdownMenuItem(
-                        text = { Text(it) },
-                        onClick = {
-                            payload = it
-                            expanded = false
-                        }
-                    )
-                }
-            }
-        }
-
-        OutlinedTextField(
-            value = host,
-            onValueChange = { host = it },
-            label = { Text("LHOST") },
-            modifier = Modifier.fillMaxWidth(),
-            singleLine = true
-        )
-
-        OutlinedTextField(
-            value = port,
-            onValueChange = { port = it },
-            label = { Text("LPORT") },
-            modifier = Modifier.fillMaxWidth(),
-            singleLine = true
-        )
-
-        if (!privateAddress) {
-            Surface(
-                color = Color(0xFFCC0000),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Text(
-                    "SECURITY ALERT: Non-private bind address detected.",
-                    color = Color.White,
-                    modifier = Modifier.padding(12.dp)
-                )
-            }
-        }
+        Text("Status: $status")
 
         Button(
             onClick = {
-                scope.launch(Dispatchers.IO) {
+                val selected = apkUri ?: return@Button
+
+                scope.launch {
                     running = true
-                    logs.add("Starting safe APK inspection...")
-                    logs.add("Checking APK selection...")
-                    logs.add("Binary instrumentation disabled.")
-                    logs.add("No executable payload generated.")
-                    running = false
+                    status = "INSPECTING"
+                    report = listOf("Starting APK inspection...")
+
+                    try {
+                        val result = withContext(Dispatchers.IO) {
+                            val workDir = File(context.cacheDir, "venomous")
+                            workDir.mkdirs()
+
+                            val apkFile = File.createTempFile(
+                                "selected_", ".apk", workDir
+                            )
+
+                            try {
+                                context.contentResolver
+                                    .openInputStream(selected)
+                                    ?.use { input ->
+                                        apkFile.outputStream().use { output ->
+                                            input.copyTo(output)
+                                        }
+                                    } ?: error("Unable to open selected APK")
+
+                                val inspection =
+                                    ApkInstrumenter().inspect(apkFile, workDir)
+
+                                val log = File(
+                                    context.filesDir,
+                                    "venomous_audit.log"
+                                )
+
+                                log.appendText(
+                                    "\n${System.currentTimeMillis()} " +
+                                    "APK inspection: ${inspection.sha256} " +
+                                    "Warnings: ${inspection.suspicious}\n"
+                                )
+
+                                inspection.findings +
+                                    listOf(
+                                        "SHA-256: ${inspection.sha256}",
+                                        "Audit log saved",
+                                        "Inspection completed"
+                                    )
+                            } finally {
+                                apkFile.delete()
+                            }
+                        }
+
+                        report = result
+                        status = "INSPECTION COMPLETE"
+                    } catch (e: Exception) {
+                        report = listOf(
+                            "INSPECTION FAILED",
+                            e.message ?: "Unknown error"
+                        )
+                        status = "ERROR"
+                    } finally {
+                        running = false
+                    }
                 }
             },
             enabled = apkUri != null && !running,
             modifier = Modifier.fillMaxWidth()
         ) {
-            Text(if (running) "PROCESSING..." else "INSPECT APK")
+            Text(if (running) "INSPECTING..." else "INSPECT APK")
         }
 
         HorizontalDivider()
 
-        Text("INJECTION / INSPECTION LOG")
+        Text(
+            "SECURITY ANALYSIS",
+            style = MaterialTheme.typography.titleMedium
+        )
 
         LazyColumn(
-            modifier = Modifier.weight(1f),
-            reverseLayout = true
+            modifier = Modifier.weight(1f)
         ) {
-            items(logs.reversed()) { entry ->
+            items(report) { line ->
                 Text(
-                    entry,
-                    modifier = Modifier.padding(vertical = 5.dp),
-                    style = MaterialTheme.typography.bodySmall
+                    line,
+                    style = MaterialTheme.typography.bodySmall,
+                    modifier = Modifier.padding(vertical = 5.dp)
                 )
+                HorizontalDivider()
             }
         }
     }
