@@ -10,6 +10,9 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.platform.LocalContext
+import com.venomous.core.ApkInstrumenter
+import com.venomous.core.ApkRebuilder
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -17,21 +20,69 @@ import java.io.File
 
 @Composable
 fun LabScreen() {
-    val context = androidx.compose.ui.platform.LocalContext.current
-
-    var apkUri by remember { mutableStateOf<Uri?>(null) }
-    var running by remember { mutableStateOf(false) }
-    var report by remember { mutableStateOf<List<String>>(emptyList()) }
-    var status by remember { mutableStateOf("READY") }
-
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
-    val launcher = rememberLauncherForActivityResult(
+    var apkUri by remember { mutableStateOf<Uri?>(null) }
+    var signedFile by remember { mutableStateOf<File?>(null) }
+    var running by remember { mutableStateOf(false) }
+    var status by remember { mutableStateOf("READY") }
+    var report by remember { mutableStateOf<List<String>>(emptyList()) }
+
+    val picker = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument()
     ) { uri ->
         apkUri = uri
+        signedFile = null
         report = emptyList()
         status = if (uri != null) "APK SELECTED" else "READY"
+    }
+
+    val saver = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument(
+            "application/vnd.android.package-archive"
+        )
+    ) { uri ->
+        val file = signedFile
+
+        if (uri != null && file != null) {
+            scope.launch {
+                running = true
+                try {
+                    withContext(Dispatchers.IO) {
+                        context.contentResolver.openOutputStream(uri)?.use {
+                            output ->
+                            file.inputStream().use { input ->
+                                input.copyTo(output)
+                            }
+                        } ?: error("Cannot write selected destination")
+                    }
+
+                    status = "SIGNED APK SAVED"
+                    report = report + "Saved APK to selected location"
+                } catch (e: Exception) {
+                    status = "SAVE FAILED"
+                    report = report + (e.message ?: "Save error")
+                } finally {
+                    running = false
+                }
+            }
+        }
+    }
+
+    fun copySelected(uri: Uri): File {
+        val work = File(context.cacheDir, "venomous")
+        work.mkdirs()
+
+        val temp = File.createTempFile("selected_", ".apk", work)
+
+        context.contentResolver.openInputStream(uri)?.use { input ->
+            temp.outputStream().use { output ->
+                input.copyTo(output)
+            }
+        } ?: error("Cannot open selected APK")
+
+        return temp
     }
 
     Column(
@@ -45,20 +96,18 @@ fun LabScreen() {
             style = MaterialTheme.typography.headlineMedium
         )
 
-        Text("APK Security Inspection")
+        Text("APK Inspection • Rebuilding • Signing")
 
         OutlinedButton(
             onClick = {
-                launcher.launch(
+                picker.launch(
                     arrayOf("application/vnd.android.package-archive")
                 )
             },
+            enabled = !running,
             modifier = Modifier.fillMaxWidth()
         ) {
-            Text(
-                if (apkUri == null) "SELECT APK"
-                else "CHANGE SELECTED APK"
-            )
+            Text(if (apkUri == null) "SELECT APK" else "CHANGE APK")
         }
 
         Text("Status: $status")
@@ -74,44 +123,27 @@ fun LabScreen() {
 
                     try {
                         val result = withContext(Dispatchers.IO) {
-                            val workDir = File(context.cacheDir, "venomous")
-                            workDir.mkdirs()
-
-                            val apkFile = File.createTempFile(
-                                "selected_", ".apk", workDir
-                            )
+                            val work = File(context.cacheDir, "venomous")
+                            work.mkdirs()
+                            val temp = copySelected(selected)
 
                             try {
-                                context.contentResolver
-                                    .openInputStream(selected)
-                                    ?.use { input ->
-                                        apkFile.outputStream().use { output ->
-                                            input.copyTo(output)
-                                        }
-                                    } ?: error("Unable to open selected APK")
-
                                 val inspection =
-                                    ApkInstrumenter().inspect(apkFile, workDir)
+                                    ApkInstrumenter().inspect(temp, work)
 
-                                val log = File(
+                                File(
                                     context.filesDir,
                                     "venomous_audit.log"
-                                )
-
-                                log.appendText(
+                                ).appendText(
                                     "\n${System.currentTimeMillis()} " +
-                                    "APK inspection: ${inspection.sha256} " +
-                                    "Warnings: ${inspection.suspicious}\n"
+                                    "Inspection ${inspection.sha256}; " +
+                                    "warnings=${inspection.suspicious}\n"
                                 )
 
                                 inspection.findings +
-                                    listOf(
-                                        "SHA-256: ${inspection.sha256}",
-                                        "Audit log saved",
-                                        "Inspection completed"
-                                    )
+                                    listOf("SHA-256: ${inspection.sha256}")
                             } finally {
-                                apkFile.delete()
+                                temp.delete()
                             }
                         }
 
@@ -131,19 +163,89 @@ fun LabScreen() {
             enabled = apkUri != null && !running,
             modifier = Modifier.fillMaxWidth()
         ) {
-            Text(if (running) "INSPECTING..." else "INSPECT APK")
+            Text("INSPECT APK")
+        }
+
+        Button(
+            onClick = {
+                val selected = apkUri ?: return@Button
+
+                scope.launch {
+                    running = true
+                    signedFile = null
+                    status = "REBUILDING AND SIGNING"
+                    report = listOf(
+                        "Creating a separate APK copy...",
+                        "Checking ZIP paths and duplicate entries...",
+                        "Removing obsolete APK signature metadata...",
+                        "Aligning and signing..."
+                    )
+
+                    try {
+                        val result = withContext(Dispatchers.IO) {
+                            val work = File(context.cacheDir, "venomous")
+                            work.mkdirs()
+                            val temp = copySelected(selected)
+
+                            try {
+                                val output = File(
+                                    context.filesDir,
+                                    "venomous_exports"
+                                )
+                                output.mkdirs()
+
+                                ApkRebuilder().rebuildAndSign(temp, output)
+                            } finally {
+                                temp.delete()
+                            }
+                        }
+
+                        signedFile = result
+                        report = listOf(
+                            "Rebuild completed",
+                            "APK signed with local Android Keystore key",
+                            "Signature verification passed",
+                            "Native library alignment requested: 4096 bytes",
+                            "Original APK was not modified",
+                            "Output: ${result.name}",
+                            "Press SAVE SIGNED APK to export it"
+                        )
+                        status = "REBUILD AND SIGN COMPLETE"
+                    } catch (e: Exception) {
+                        report = listOf(
+                            "REBUILD FAILED",
+                            e.message ?: "Unknown error"
+                        )
+                        status = "ERROR"
+                    } finally {
+                        running = false
+                    }
+                }
+            },
+            enabled = apkUri != null && !running,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Text("REBUILD + ALIGN + SIGN")
+        }
+
+        OutlinedButton(
+            onClick = {
+                saver.launch("Venomous-rebuilt-signed.apk")
+            },
+            enabled = signedFile != null && !running,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Text("SAVE SIGNED APK")
         }
 
         HorizontalDivider()
 
         Text(
-            "SECURITY ANALYSIS",
+            "SECURITY REPORT",
             style = MaterialTheme.typography.titleMedium
         )
 
-        LazyColumn(
-            modifier = Modifier.weight(1f)
-        ) {
+        LazyColumn(modifier = Modifier.weight(1f)) {
             items(report) { line ->
                 Text(
                     line,
